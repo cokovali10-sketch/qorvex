@@ -16,7 +16,7 @@ import (
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
-	log.Println("Qorvex v0.2.0 — AI Code Verification Platform")
+	log.Println("Qorvex v0.3.0 - AI Code Verification Platform")
 	log.Println("Build. Test. Verify.")
 
 	s := store.New()
@@ -41,11 +41,11 @@ func main() {
 		addr = ":" + envPort
 	}
 
-	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
-	fmt.Println("  Qorvex Platform v0.2.0")
+	fmt.Println("========================================")
+	fmt.Println("  Qorvex Platform v0.3.0")
 	fmt.Println("  API:  http://localhost" + addr)
 	fmt.Println("  Docs: http://localhost" + addr + "/api/v1/health")
-	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	fmt.Println("========================================")
 
 	if err := server.Start(addr); err != nil {
 		log.Fatalf("Server error: %v", err)

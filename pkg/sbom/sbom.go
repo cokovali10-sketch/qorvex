@@ -9,13 +9,13 @@ import (
 
 // Component represents a single SBOM component (library, module, package).
 type Component struct {
-	Type     string `xml:"type,attr"`
-	BOMRef   string `xml:"bom-ref,attr,omitempty"`
-	Name     string `xml:"name"`
-	Version  string `xml:"version,omitempty"`
-	PURL     string `xml:"purl,omitempty"`
-	Hash     string `xml:"hash,omitempty"`
-	Licenses []License `xml:"licenses>license,omitempty"`
+	Type     string            `xml:"type,attr"`
+	BOMRef   string            `xml:"bom-ref,attr,omitempty"`
+	Name     string            `xml:"name"`
+	Version  string            `xml:"version,omitempty"`
+	PURL     string            `xml:"purl,omitempty"`
+	Hash     string            `xml:"hash,omitempty"`
+	Licenses []License         `xml:"licenses>license,omitempty"`
 	Metadata map[string]string `xml:"-"`
 }
 
@@ -39,12 +39,12 @@ type Metadata struct {
 
 // Bom is the CycloneDX BOM document.
 type Bom struct {
-	XMLName     xml.Name `xml:"bom"`
-	Xmlns       string   `xml:"xmlns,attr"`
-	Version     string   `xml:"version,attr"`
-	Serial      string   `xml:"serial,attr,omitempty"`
-	Metadata    *Metadata `xml:"metadata,omitempty"`
-	Components  []Component `xml:"components>component,omitempty"`
+	XMLName      xml.Name     `xml:"bom"`
+	Xmlns        string       `xml:"xmlns,attr"`
+	Version      string       `xml:"version,attr"`
+	Serial       string       `xml:"serial,attr,omitempty"`
+	Metadata     *Metadata    `xml:"metadata,omitempty"`
+	Components   []Component  `xml:"components>component,omitempty"`
 	Dependencies []Dependency `xml:"dependencies>dependency,omitempty"`
 }
 
@@ -121,7 +121,6 @@ func (g *Generator) Generate(components []Component) (*Bom, error) {
 	return bom, nil
 }
 
-
 // String returns a compact text summary of the BOM.
 func (b *Bom) String() string {
 	var sb strings.Builder
@@ -131,6 +130,7 @@ func (b *Bom) String() string {
 	}
 	return sb.String()
 }
+
 // ToXML writes the BOM as CycloneDX XML.
 func (b *Bom) ToXML() ([]byte, error) {
 	return xml.MarshalIndent(b, "", "  ")

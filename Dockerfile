@@ -6,7 +6,7 @@
 # =============================================================================
 FROM golang:1.26-alpine AS go-builder
 
-RUN apk add --no-cache git gcc musl-dev
+RUN apk add --no-cache git
 
 WORKDIR /app
 
@@ -14,7 +14,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=1 GOOS=linux go build -ldflags="-s -w" -o qorvex ./cmd/qorvex
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o qorvex ./cmd/qorvex
 
 # =============================================================================
 # Stage 2: Build Rust sandbox
@@ -56,7 +56,7 @@ COPY python/scanners ./scanners
 COPY python/tests ./tests
 
 # Install scanners in development mode
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir .
 
 # =============================================================================
 # Stage 5: Final runtime image
@@ -92,9 +92,6 @@ COPY --from=py-prep /usr/local/bin/ /usr/local/bin/
 # Copy TypeScript dashboard build
 COPY --from=ts-builder /app/ts/dist/ ./assets/
 
-# Copy configuration
-COPY config/ ./config/
-COPY pkg/orchestrator/rules/ ./rules/
 
 # Create directories
 RUN mkdir -p /app/data /app/logs /app/backups /app/sandbox
@@ -108,10 +105,10 @@ USER qorvex-user
 EXPOSE 8420
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8420/health || exit 1
+    CMD curl -f http://localhost:8420/api/v1/health || exit 1
 
 ENTRYPOINT ["dumb-init", "--"]
-CMD ["./qorvex", "--config", "config/qorvex.yaml"]
+CMD ["./qorvex"]
 
 LABEL org.opencontainers.image.title="Qorvex" \
       org.opencontainers.image.description="AI Code Verification Platform" \

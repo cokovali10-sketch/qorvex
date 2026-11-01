@@ -31,14 +31,14 @@ func ExportJSON(run *platform.CheckRun) ([]byte, error) {
 
 // sarifRun is the top-level SARIF document.
 type sarifRun struct {
-	Version   string     `json:"version"`
-	Schema    string     `json:"$schema"`
-	Runs      []sarifRunData `json:"runs"`
+	Version string         `json:"version"`
+	Schema  string         `json:"$schema"`
+	Runs    []sarifRunData `json:"runs"`
 }
 
 type sarifRunData struct {
-	Tool      sarifTool      `json:"tool"`
-	Results   []sarifResult  `json:"results"`
+	Tool    sarifTool     `json:"tool"`
+	Results []sarifResult `json:"results"`
 }
 
 type sarifTool struct {
@@ -46,18 +46,18 @@ type sarifTool struct {
 }
 
 type sarifDriver struct {
-	Name    string         `json:"name"`
-	Version string         `json:"version"`
-	Rules   []sarifRule    `json:"rules,omitempty"`
+	Name    string      `json:"name"`
+	Version string      `json:"version"`
+	Rules   []sarifRule `json:"rules,omitempty"`
 }
 
 type sarifRule struct {
-	ID          string         `json:"id"`
-	Name        string         `json:"name"`
-	ShortDesc   sarifMessage   `json:"shortDescription"`
-	FullDesc    sarifMessage   `json:"fullDescription,omitempty"`
-	Help        sarifMessage   `json:"help,omitempty"`
-	Properties  sarifProperties `json:"properties,omitempty"`
+	ID         string          `json:"id"`
+	Name       string          `json:"name"`
+	ShortDesc  sarifMessage    `json:"shortDescription"`
+	FullDesc   sarifMessage    `json:"fullDescription,omitempty"`
+	Help       sarifMessage    `json:"help,omitempty"`
+	Properties sarifProperties `json:"properties,omitempty"`
 }
 
 type sarifProperties struct {
@@ -66,10 +66,10 @@ type sarifProperties struct {
 }
 
 type sarifResult struct {
-	RuleID    string         `json:"ruleId"`
-	RuleIndex int            `json:"ruleIndex"`
-	Level     string         `json:"level"`
-	Message   sarifMessage   `json:"message"`
+	RuleID    string          `json:"ruleId"`
+	RuleIndex int             `json:"ruleIndex"`
+	Level     string          `json:"level"`
+	Message   sarifMessage    `json:"message"`
 	Locations []sarifLocation `json:"locations,omitempty"`
 }
 
@@ -107,11 +107,11 @@ func ExportSARIF(run *platform.CheckRun) ([]byte, error) {
 			idx = len(rules)
 			ruleIndex[f.RuleID] = idx
 			rules = append(rules, sarifRule{
-				ID:          f.RuleID,
-				Name:        f.Category,
-				ShortDesc:   sarifMessage{Text: f.Description},
-				FullDesc:    sarifMessage{Text: f.Description},
-				Properties:  sarifProperties{SecuritySeverity: sarifSeverity(f.Severity)},
+				ID:         f.RuleID,
+				Name:       f.Category,
+				ShortDesc:  sarifMessage{Text: f.Description},
+				FullDesc:   sarifMessage{Text: f.Description},
+				Properties: sarifProperties{SecuritySeverity: sarifSeverity(f.Severity)},
 			})
 		}
 		results = append(results, sarifResult{

@@ -35,21 +35,21 @@ type Claims struct {
 
 // Server is the REST API server for Qorvex.
 type Server struct {
-	store         *store.Store
-	auditor       *audit.Logger
-	policyEngine  *policy.Engine
-	orchestrator  *orchestrator.Orchestrator
-	mux           *http.ServeMux
-	jwtSecret     []byte
+	store        *store.Store
+	auditor      *audit.Logger
+	policyEngine *policy.Engine
+	orchestrator *orchestrator.Orchestrator
+	mux          *http.ServeMux
+	jwtSecret    []byte
 }
 
 func NewServer(s *store.Store, al *audit.Logger, pe *policy.Engine, o *orchestrator.Orchestrator, jwtSecret string) *Server {
 	sv := &Server{
-		store:         s,
-		auditor:       al,
-		policyEngine:  pe,
-		orchestrator:  o,
-		jwtSecret:     []byte(jwtSecret),
+		store:        s,
+		auditor:      al,
+		policyEngine: pe,
+		orchestrator: o,
+		jwtSecret:    []byte(jwtSecret),
 	}
 	sv.setupRoutes()
 	return sv

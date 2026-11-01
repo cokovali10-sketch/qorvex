@@ -12,10 +12,10 @@ func testRun() *platform.CheckRun {
 		ID:     "chk-1",
 		Status: "completed",
 		Result: &platform.Report{
-			ID:          "rep-1",
-			CheckRunID:  "chk-1",
-			Score:       72.5,
-			RiskLevel:   "medium",
+			ID:             "rep-1",
+			CheckRunID:     "chk-1",
+			Score:          72.5,
+			RiskLevel:      "medium",
 			SeverityCounts: map[string]int{"high": 1, "medium": 2, "low": 3},
 			Findings: []platform.Finding{
 				{

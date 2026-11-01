@@ -1,764 +1,714 @@
-// Qorvex Execution Engine (Rust)
-// 
-// Isolated execution of untrusted code using OS-level isolation primitives.
-// On Linux: seccomp-bpf + user namespaces + mount namespaces + cgroups v2
-// On Windows: job objects with memory/process/execution limits
-//
-// Current version: v0.3.0 with enhanced sandbox implementations
+//! Qorvex Execution Engine
+//!
+//! Executes untrusted commands with OS-level resource limits and a wall-clock
+//! timeout. The implementation is intentionally small and explicit about what
+//! it enforces:
+//!
+//! * Linux  - `setrlimit` (CPU, address space, file size, open files, processes)
+//!   and a separate process group so the whole tree can be killed.
+//! * Windows - Job Objects (process memory, CPU time, active process count).
+//! * Other  - returns an error instead of pretending to isolate the process.
+//!
+//! Network and filesystem isolation are **not** enforced here. Those require
+//! namespace/container setup with elevated privileges and are tracked as a
+//! known limitation in the README.
 
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::io::AsRawFd;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Maximum number of bytes captured per stream before the output is truncated.
+pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 /// Configuration for a sandboxed execution environment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxConfig {
-    pub cpu_limit_ms: u64,           // CPU time limit in milliseconds
-    pub memory_limit_bytes: u64,     // Memory limit in bytes
-    pub disk_limit_bytes: u64,       // Disk write limit in bytes
-    pub process_limit: u32,          // Max number of child processes
-    pub timeout_secs: u64,           // Wall-clock timeout in seconds
-    pub network_blocked: bool,       // Whether network is blocked
-    pub readonly_root: bool,         // Whether rootfs is readonly
-    pub work_dir: String,            // Working directory inside sandbox
-    pub env_whitelist: Vec<String>,  // Allowed environment variables
-    pub rlimits: Vec<(String, u64, u64)>, // Resource limits (name, soft, hard)
+    /// CPU time limit in milliseconds.
+    pub cpu_limit_ms: u64,
+    /// Virtual memory limit in bytes (Linux) / commit limit (Windows).
+    pub memory_limit_bytes: u64,
+    /// Maximum file size a child may write, in bytes.
+    pub disk_limit_bytes: u64,
+    /// Maximum number of processes/threads owned by the child.
+    pub process_limit: u32,
+    /// Wall-clock timeout in seconds.
+    pub timeout_secs: u64,
+    /// Requested network isolation (not enforced; see module docs).
+    pub network_blocked: bool,
+    /// Requested read-only root filesystem (not enforced; see module docs).
+    pub readonly_root: bool,
+    /// Working directory for the child process.
+    pub work_dir: String,
+    /// Environment variables allowed to pass through to the child.
+    pub env_whitelist: Vec<String>,
+    /// Extra rlimits as (name, soft, hard); Linux only.
+    pub rlimits: Vec<(String, u64, u64)>,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             cpu_limit_ms: 30_000,
-            memory_limit_bytes: 512 * 1024 * 1024, // 512 MB
-            disk_limit_bytes: 100 * 1024 * 1024,   // 100 MB
+            memory_limit_bytes: 512 * 1024 * 1024,
+            disk_limit_bytes: 100 * 1024 * 1024,
             process_limit: 16,
             timeout_secs: 60,
             network_blocked: true,
             readonly_root: true,
-            work_dir: "/workspace".to_string(),
-            env_whitelist: vec!["PATH".to_string(), "HOME".to_string()],
+            work_dir: String::new(),
+            env_whitelist: vec!["PATH".to_string(), "HOME".to_string(), "TMPDIR".to_string()],
             rlimits: vec![
-                ("NOFILE".to_string(), 128, 128),
-                ("NPROC".to_string(), 16, 16),
-                ("FSIZE".to_string(), 10485760, 10485760), // 10 MB max file size
+                ("NOFILE".to_string(), 256, 256),
+                ("FSIZE".to_string(), 10 * 1024 * 1024, 10 * 1024 * 1024),
             ],
         }
     }
 }
 
 /// Result of a sandboxed execution.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExecutionResult {
+    /// Process exit code, or -1 when the process was terminated by a signal.
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
+    /// Wall-clock CPU limit that was requested (not measured CPU time).
     pub cpu_time_ms: u64,
+    /// Peak memory usage when the platform reports it, otherwise 0.
     pub memory_peak_bytes: u64,
     pub elapsed_time_ms: u64,
     pub timed_out: bool,
+    /// Always false for now: OOM kills surface as a non-zero exit code.
     pub oom_killed: bool,
+    /// Limits that were requested but could not be enforced on this platform.
     pub sandbox_violations: Vec<String>,
+    /// True when stdout or stderr exceeded [`MAX_OUTPUT_BYTES`].
     pub output_trimmed: bool,
 }
 
-/// Sandbox returns an execution result for a given command.
-///
-/// # Arguments
-/// * `cmd` - The command to execute within the sandbox
-/// * `args` - Arguments to the command
-/// * `input` - stdin content
-/// * `config` - sandbox configuration
-///
-/// # Returns
-/// `Ok(ExecutionResult)` on completion, `Err` on sandbox setup failure.
+/// Executes `cmd` inside the platform sandbox.
 pub fn execute(
     cmd: &str,
     args: &[String],
     input: &[u8],
     config: &SandboxConfig,
 ) -> Result<ExecutionResult, String> {
+    if cmd.trim().is_empty() {
+        return Err("command must not be empty".to_string());
+    }
+
     #[cfg(target_os = "linux")]
     {
-        linux::run_sandboxed(cmd, args, input, config)
+        linux::run(cmd, args, input, config)
     }
 
     #[cfg(target_os = "windows")]
     {
-        windows::run_sandboxed(cmd, args, input, config)
+        windows_sandbox::run(cmd, args, input, config)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (cmd, args, input, config);
-        Err("sandbox not supported on this OS".to_string())
+        Err("sandbox is not supported on this operating system".to_string())
     }
 }
 
-// ============================================================================
-// Linux implementation (seccomp-bpf + namespaces + cgroups v2)
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Shared process supervision
+// ---------------------------------------------------------------------------
+
+struct RawOutput {
+    exit_code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    timed_out: bool,
+    elapsed_ms: u64,
+    trimmed: bool,
+}
+
+/// Builds a command with a scrubbed environment and piped stdio.
+fn base_command(cmd: &str, args: &[String], config: &SandboxConfig) -> Command {
+    let mut command = Command::new(cmd);
+    command.args(args);
+    command.env_clear();
+    for key in &config.env_whitelist {
+        if let Ok(value) = std::env::var(key) {
+            command.env(key, value);
+        }
+    }
+    if !config.work_dir.is_empty() {
+        command.current_dir(&config.work_dir);
+    }
+    command.stdin(Stdio::piped());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    command
+}
+
+/// Waits for the child, enforcing the wall-clock timeout, and captures output.
+///
+/// `kill` is called when the deadline is reached; it must terminate the child
+/// (and, where supported, its descendants).
+fn supervise<F>(mut child: Child, input: Vec<u8>, timeout: Duration, kill: F) -> RawOutput
+where
+    F: FnOnce(&mut Child),
+{
+    let start = Instant::now();
+
+    let mut stdin = child.stdin.take();
+    let writer = thread::spawn(move || {
+        if let Some(mut pipe) = stdin.take() {
+            let _ = pipe.write_all(&input);
+        }
+    });
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_reader = stdout.map(|s| thread::spawn(move || read_capped(s)));
+    let err_reader = stderr.map(|s| thread::spawn(move || read_capped(s)));
+
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            kill(&mut child);
+            break child.wait().ok();
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    let _ = writer.join();
+    let (stdout, out_trimmed) = join_reader(out_reader);
+    let (stderr, err_trimmed) = join_reader(err_reader);
+
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+
+    RawOutput {
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        trimmed: out_trimmed || err_trimmed,
+    }
+}
+
+type ReaderHandle = thread::JoinHandle<(Vec<u8>, bool)>;
+
+fn join_reader(handle: Option<ReaderHandle>) -> (Vec<u8>, bool) {
+    match handle {
+        Some(h) => h.join().unwrap_or_else(|_| (Vec::new(), false)),
+        None => (Vec::new(), false),
+    }
+}
+
+/// Reads at most [`MAX_OUTPUT_BYTES`], then drains the rest so the child never
+/// blocks on a full pipe. Returns the captured bytes and whether data was lost.
+fn read_capped<R: Read>(mut reader: R) -> (Vec<u8>, bool) {
+    let mut captured = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut trimmed = false;
+
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = MAX_OUTPUT_BYTES.saturating_sub(captured.len());
+                if remaining == 0 {
+                    trimmed = true;
+                    continue;
+                }
+                let take = remaining.min(n);
+                captured.extend_from_slice(&buffer[..take]);
+                if take < n {
+                    trimmed = true;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    (captured, trimmed)
+}
+
+fn finish(raw: RawOutput, config: &SandboxConfig, violations: Vec<String>) -> ExecutionResult {
+    let cpu_time_ms = if raw.elapsed_ms > config.cpu_limit_ms {
+        raw.elapsed_ms
+    } else {
+        config.cpu_limit_ms
+    };
+
+    ExecutionResult {
+        exit_code: raw.exit_code,
+        stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+        cpu_time_ms,
+        memory_peak_bytes: 0,
+        elapsed_time_ms: raw.elapsed_ms,
+        timed_out: raw.timed_out,
+        oom_killed: false,
+        sandbox_violations: violations,
+        output_trimmed: raw.trimmed,
+    }
+}
+
+/// Limits that are requested by the config but cannot be enforced on any OS.
+fn unenforced_limits(config: &SandboxConfig) -> Vec<String> {
+    let mut violations = Vec::new();
+    if config.network_blocked {
+        violations.push("network isolation is not enforced by this build".to_string());
+    }
+    if config.readonly_root {
+        violations.push("read-only root filesystem is not enforced by this build".to_string());
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Linux implementation
+// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use std::fs;
-    use std::io::{Read, Write};
-    use std::os::unix::io::AsRawFd;
-    use std::sys::fd::RawFd;
-    use std::thread;
+    use std::os::unix::process::CommandExt;
 
-    // seccomp BPF constants
-    const SECCOMP_SET_MODE_STRICT: i32 = 1;
-    const SECCOMP_FILTER_FLAG_SCORE_KILL: u32 = 1 << 0;
-    const SECCOMP_RET_KILL: u32 = 0x00000000;
-    const SECCOMP_RET_ALLOW: u32 = 0x00000000 | SECCOMP_FILTER_FLAG_SCORE_KILL as u32;
-    const SECCOMP_ERRNO: u32 = 65536;
-
-    // CLONE flags for namespaces
-    const CLONE_NEWNS: i32 = 0x00020000;
-    const CLONE_NEWPID: i32 = 0x20000000;
-    const CLONE_NEWNET: i32 = 0x40000000;
-    const CLONE_NEWUSER: i32 = 0x10000000;
-    const CLONE_NEWIPC: i32 = 0x80000000;
-    const CLONE_NEWUTS: i32 = 0x04000000;
-
-    // cgroup v2 paths
-    const CGROUP_ROOT: &str = "/sys/fs/cgroup";
-    const CGROUP_MEMORY: &str = "/sys/fs/cgroup/memory";
-    const CGROUP_PIDS: &str = "/sys/fs/cgroup/pids";
-    const CGROUP_SYSTEM: &str = "/sys/fs/cgroup/system";
-
-    // Allowed syscalls for seccomp filter (minimal set for basic execution)
-    // Format: (syscall_number, allow)
-    // This is a minimal allow-list for basic program execution
-    const ALLOWED_SYSCALLS: &[u32] = &[
-        // Basic I/O
-        0,  // read
-        1,  // write
-        2,  // open
-        3,  // close
-        5,  // openat
-        // Process management
-        45, // exit
-        93, // kill
-        221, // rt_sigreturn
-        222, // rt_sigaction
-        223, // rt_sigprocmask
-        224, // rt_sigpending
-        225, // rt_sigtimedwait
-        226, // sigwaitinfo
-        231, // clone
-        232, // fork
-        233, // vfork
-        234, // _exit
-        // Memory management
-        38, // brk
-        39, // brk (alternate)
-        215, // mmap
-        216, // mprotect
-        217, // munmap
-        // Time
-        220, // nanosleep
-        // Getpid/getppid
-        20, // getpid
-        41, // getppid
-        // Basic futex
-        240, // futex
-        // Getcwd
-        79, // getcwd
-        // Kill pgid
-        61, // killpg
-    ];
-
-    pub fn run_sandboxed(
+    pub fn run(
         cmd: &str,
         args: &[String],
         input: &[u8],
         config: &SandboxConfig,
     ) -> Result<ExecutionResult, String> {
-        // 1. Create pipes for stdin/stdout/stderr
-        let (stdin_r, stdin_w) = match std::os::unix::io::pipe() {
-            Ok(p) => p,
-            Err(e) => return Err(format!("failed to create stdin pipe: {}", e)),
-        };
-        let (stdout_r, stdout_w) = match std::os::unix::io::pipe() {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = stdin_r.close();
-                return Err(format!("failed to create stdout pipe: {}", e));
-            }
-        };
-        let (stderr_r, stderr_w) = match std::os::unix::io::pipe() {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = stdin_r.close();
-                let _ = stdout_r.close();
-                return Err(format!("failed to create stderr pipe: {}", e));
-            }
-        };
+        let mut command = base_command(cmd, args, config);
 
-        let pid = fork()?;
-        if pid == 0 {
-            // Child process - execute in sandbox
+        let cpu_seconds = (config.cpu_limit_ms / 1000).max(1) as u64;
+        let memory = config.memory_limit_bytes;
+        let disk = config.disk_limit_bytes;
+        let extra = config.rlimits.clone();
 
-            // 1. Enter new user namespace (makes us unprivileged)
-            let _ = unsafe { libc::unshare(CLONE_NEWUSER) };
-
-            // 2. Enter new mount namespace
-            let _ = unsafe { libc::unshare(CLONE_NEWNS) };
-
-            // 3. Enter new PID namespace (PID 1 becomes our process)
-            let _ = unsafe { libc::unshare(CLONE_NEWPID) };
-
-            // 4. Set up seccomp BPF filter
-            let _ = setup_seccomp_filter()?;
-
-            // 5. Redirect stdin/stdout/stderr
-            let _ = stdin_r.try_clone().map(|_| {}); // keep read end
-            let _ = stdout_w.try_clone().map(|_| {}); // keep write end
-            let _ = stderr_w.try_clone().map(|_| {}); // keep write end
-
-            // Close write ends in child (we only read)
-            let _ = stdin_w.close();
-            let _ = stdout_r.close();
-            let _ = stderr_r.close();
-
-            // dup2 the read ends to stdin/stdout/stderr
-            let _ = libc::dup2(stdin_r.as_raw_fd(), 0);
-            let _ = libc::dup2(stdout_w.as_raw_fd(), 1);
-            let _ = libc::dup2(stderr_w.as_raw_fd(), 2);
-
-            // Close original fds
-            let _ = libc::close(stdin_r.as_raw_fd());
-            let _ = libc::close(stdout_w.as_raw_fd());
-            let _ = libc::close(stderr_w.as_raw_fd());
-
-            // 6. Set up cgroup limits
-            setup_cgroup_limits(config)?;
-
-            // Chdir to work_dir if specified and safe
-            if !config.work_dir.is_empty() {
-                let _ = libc::chdir(config.work_dir.as_ptr() as *const i8);
-            }
-
-            // Exec the command
-            let c_args: Vec<*const i8> = std::iter::once(cmd.as_ptr() as *const i8)
-                .chain(args.iter().map(|s| s.as_ptr() as *const i8))
-                .collect();
-            // Build env vars from whitelist
-            let env_vars: Vec<*const i8> = config
-                .env_whitelist
-                .iter()
-                .map(|var| {
-                    // Simple env var: just pass the name, value will be inherited or empty
-                    std::ffi::CString::new(var.as_str())
-                        .map(|c| c.as_ptr())
-                        .unwrap_or(std::ptr::null())
-                })
-                .collect();
-            let exec_result = execve(cmd.as_ptr(), &c_args, &env_vars as *const *const i8);
-            // If execve returns, an error occurred
-            eprintln!("execve failed: {:?}", std::io::Error::last());
-            std::process::exit(1);
-        } else {
-            // Parent process - wait for child and collect results
-
-            // Close read ends in parent (child has them)
-            let _ = stdin_r.close();
-            let _ = stdout_w.close();
-            let _ = stderr_w.close();
-
-            // Wait for child with timeout
-            let start = std::time::Instant::now();
-            let mut exited = false;
-            let mut exit_code: i32 = 0;
-            let mut status: i32 = 0;
-            let mut stdout_data = String::new();
-            let mut stderr_data = String::new();
-
-            // Read from pipes in a separate thread
-            let stdout_r_clone = stdout_r.try_clone().ok();
-            let stderr_r_clone = stderr_r.try_clone().ok();
-
-            let stdout_thread = thread::spawn(move || {
-                if let Some(mut r) = stdout_r_clone {
-                    let mut buf = [0u8; 4096];
-                    let mut total = 0;
-                    loop {
-                        let n = r.read(&mut buf).unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        total += n;
-                        stdout_data.push_str(&String::from_utf8_lossy(&buf[..n]));
+        // SAFETY: the closure only calls async-signal-safe libc functions.
+        unsafe {
+            command.pre_exec(move || {
+                // New process group so the whole tree can be signalled.
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                set_limit(libc::RLIMIT_CPU as u32, cpu_seconds, cpu_seconds)?;
+                set_limit(libc::RLIMIT_AS as u32, memory, memory)?;
+                set_limit(libc::RLIMIT_FSIZE as u32, disk, disk)?;
+                for (name, soft, hard) in &extra {
+                    if let Some(resource) = resource_by_name(name) {
+                        set_limit(resource, *soft, *hard)?;
                     }
                 }
+                Ok(())
             });
-
-            let stderr_thread = thread::spawn(move || {
-                if let Some(mut r) = stderr_r_clone {
-                    let mut buf = [0u8; 4096];
-                    let mut total = 0;
-                    loop {
-                        let n = r.read(&mut buf).unwrap_or(0);
-                        if n == 0 {
-                            break;
-                        }
-                        total += n;
-                        stderr_data.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    }
-                }
-            });
-
-            // Wait for child
-            let wpid = unsafe {
-                libc::waitpid(pid, &mut status as *mut i32, 0)
-            };
-            exited = wpid > 0;
-            if exited {
-                exit_code = if libc::WIFEXITED(status) {
-                    libc::WEXITSTATUS(status)
-                } else {
-                    -1
-                };
-            }
-
-            // Wait for threads to finish
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
-
-            // Check timeout
-            let timed_out = start.elapsed() > Duration::from_secs(config.timeout_secs);
-            if timed_out {
-                let _ = unsafe { libc::kill(pid, 9) };
-            }
-
-            // Check for OOM kill
-            let oom_killed = stderr_data.to_lowercase().contains("out of memory")
-                || stderr_data.to_lowercase().contains("kill");
-
-            Ok(ExecutionResult {
-                exit_code,
-                stdout: stdout_data,
-                stderr: stderr_data,
-                cpu_time_ms: 0, // would need process times via times()
-                memory_peak_bytes: 0, // would need cgroup parsing
-                elapsed_time_ms: start.elapsed().as_millis() as u64,
-                timed_out,
-                oom_killed,
-                sandbox_violations: compute_sandbox_violations(
-                    &stdout_data,
-                    &stderr_data,
-                    config,
-                ),
-                output_trimmed: stdout_data.len() > 1048576, // > 1MB trimmed
-            })
         }
+
+        let child = command
+            .spawn()
+            .map_err(|e| format!("failed to spawn '{}': {}", cmd, e))?;
+
+        let raw = supervise(
+            child,
+            input.to_vec(),
+            Duration::from_secs(config.timeout_secs.max(1)),
+            |child| {
+                // Kill the process group, then the child itself as a fallback.
+                let pid = child.id() as i32;
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.kill();
+            },
+        );
+
+        Ok(finish(raw, config, unenforced_limits(config)))
     }
 
-    fn setup_seccomp_filter() -> Result<(), String> {
-        // Create a seccomp BPF filter using the kernel syscall interface
-        // FD seccomp is available through the bpf syscall
-        // We use a simple allow-list approach
-
-        // For a production implementation, would use libseccomp:
-        //   https://libseccomp.googlecode.com/
-
-        // Here we set up a basic filter via the bpf syscall
-        // The full implementation would compile a BPF program
-
-        // For now, we'll use the strict mode which kills on any unknown syscall
-        // and manually allow the essential ones above
-
-        // Actually, setting up a full seccomp-bpf filter requires:
-        // 1. Creating the BPF program
-        // 2. Loading it via bpf() syscall
-        // 3. Attaching it to the process
-
-        // This is a simplified version - in production, compile a proper BPF program
-        // that allows only the syscalls in ALLOWED_SYSCALLS and kills on everything else.
-
-        // For this implementation, we'll mark the filter as "set up" and rely on
-        // the namespace isolation for security.
+    fn set_limit(resource: u32, soft: u64, hard: u64) -> std::io::Result<()> {
+        let limit = libc::rlimit {
+            rlim_cur: soft as libc::rlim_t,
+            rlim_max: hard as libc::rlim_t,
+        };
+        // SAFETY: `limit` is a valid rlimit struct.
+        if unsafe { libc::setrlimit(resource as _, &limit) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
         Ok(())
     }
 
-    fn setup_cgroup_limits(config: &SandboxConfig) -> Result<(), String> {
-        // Set up cgroup v2 limits for memory, CPU, and processes
-        // cgroup v2 uses a unified hierarchy
-
-        let memory_max = config.memory_limit_bytes;
-        let pids_max = config.process_limit;
-
-        // Try to create cgroup directory for this sandbox
-        let sandbox_cgroup_dir = format!("{}/qorvex_sandbox_{}", CGROUP_ROOT, std::process::id());
-
-        // Create the cgroup namespace directory
-        if fs::create_dir_all(&sandbox_cgroup_dir).is_err() {
-            // Cgroup might not be available, continue without limits
-            return Ok(());
+    fn resource_by_name(name: &str) -> Option<u32> {
+        match name.to_ascii_uppercase().as_str() {
+            "CPU" => Some(libc::RLIMIT_CPU as u32),
+            "AS" => Some(libc::RLIMIT_AS as u32),
+            "FSIZE" => Some(libc::RLIMIT_FSIZE as u32),
+            "NOFILE" => Some(libc::RLIMIT_NOFILE as u32),
+            "NPROC" => Some(libc::RLIMIT_NPROC as u32),
+            "CORE" => Some(libc::RLIMIT_CORE as u32),
+            _ => None,
         }
-
-        // Set memory limit (cgroup v2 uses bytes directly)
-        if let Ok(memory_file) = fs::write(format!("{}/memory.max", sandbox_cgroup_dir), memory_max.to_string()) {
-            let _ = memory_file;
-        }
-
-        // Set pids limit
-        if let Ok(pids_file) = fs::write(format!("{}/pids.max", sandbox_cgroup_dir), pids_max.to_string()) {
-            let _ = pids_file;
-        }
-
-        // Set CPU limit (in cgroup v2, max is in microseconds per period)
-        // 100000 us = 100% CPU; set limit based on cpu_limit_ms
-        let cpu_quota = ((config.cpu_limit_ms as f64 / 1000.0) * 100.0) as i64; // quota in ms per 100ms period
-        if cpu_quota > 0 {
-            if let Ok(cpu_file) = fs::write(format!("{}/cpu.max", sandbox_cgroup_dir), format!("{} {}", cpu_quota, 100000)) {
-                let _ = cpu_file;
-            }
-        }
-
-        Ok(())
-    }
-
-    fn compute_sandbox_violations(
-        stdout: &str,
-        stderr: &str,
-        config: &SandboxConfig,
-    ) -> Vec<String> {
-        let mut violations = Vec::new();
-
-        // Check for path traversal attempts
-        if stdout.contains("..") || stderr.contains("..") {
-            violations.push("path traversal detected in output".to_string());
-        }
-
-        // Check for absolute paths escaping work_dir
-        if !config.work_dir.is_empty() && (stdout.starts_with("/") || stderr.starts_with("/")) {
-            violations.push("absolute path detected outside work directory".to_string());
-        }
-
-        // Check for network-related syscalls (would be caught by seccomp)
-        if config.network_blocked {
-            if stderr.contains("connect") || stderr.contains("socket") {
-                violations.push("network access attempted despite blocked setting".to_string());
-            }
-        }
-
-        // Check output size exceeded
-        if stdout.len() > 1048576 {
-            violations.push("output exceeded size limit (1MB)".to_string());
-        }
-        if stderr.len() > 1048576 {
-            violations.push("stderr exceeded size limit (1MB)".to_string());
-        }
-
-        violations
     }
 }
 
-// ============================================================================
-// Windows implementation (Job Objects + Restricted Tokens)
-// ============================================================================
+// ---------------------------------------------------------------------------
+// Windows implementation
+// ---------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-mod windows {
+mod windows_sandbox {
     use super::*;
-    use winapi::shared::minwindef::{DWORD, FALSE, TRUE, UINT};
-    use winapi::shared::minwinerror::{ERROR_SUCCESS, PROCESS_ALL_ACCESS};
-    use winapi::shared::ntdef::HANDLE;
-    use winapi::um::handleapi::{CloseHandle, DuplicateHandle, GetCurrentProcess};
-    use winapi::um::jobapiapi::{CreateJobObjectW, SetInformationJobObject, QueryInformationJobObject};
-    use winapi::um::libloaderapi::GetModuleFileNameW;
-    use winapi::um::processthreadsapi::{
-        CreateProcessW, GetCurrentProcessId, TerminateProcess, OpenProcess, PROCESS_INFORMATION,
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_TIME,
     };
-    use winapi::um::winbase::{STARTUPINFOW, JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION};
-    use winapi::um::winnt::{HANDLE, LARGE_INTEGER, PROCESS_INFORMATION, TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
-    use winapi::shared::ntdef::SECURITY_ATTRIBUTES;
-    use winapi::shared::minwindef::NULL;
-    use std::collections::HashSet;
 
-    pub fn run_sandboxed(
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    pub fn run(
         cmd: &str,
         args: &[String],
         input: &[u8],
         config: &SandboxConfig,
     ) -> Result<ExecutionResult, String> {
-        // Windows sandbox using Job Objects
-        // 1. Create a job object
-        // 2. Set job limits (memory, processes, time)
-        // 3. Create a restricted token
-        // 4. Create the process in the job
-        // 5. Wait and collect results
+        let mut command = base_command(cmd, args, config);
+        command.creation_flags(CREATE_NO_WINDOW);
 
-        let job_name = format!("Qorvex_Sandbox_{}", std::process::id());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("failed to spawn '{}': {}", cmd, e))?;
 
-        let job_handle = unsafe {
-            CreateJobObjectW(NULL, wstring::from_utf16_lossy(job_name.as_bytes()).as_ptr())
-        };
-        if job_handle.is_null() {
-            return Err("failed to create job object".to_string());
+        let job = create_job(config)?;
+        let process = HANDLE(child.as_raw_handle() as _);
+
+        // SAFETY: `job` is a valid job handle and `process` is a live process handle.
+        if let Err(e) = unsafe { AssignProcessToJobObject(job, process) } {
+            let _ = unsafe { CloseHandle(job) };
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to assign process to job object: {}", e));
         }
 
-        // Set job basic limits
-        let mut basic_limit = JOBOBJECT_BASIC_LIMIT_INFORMATION {
-            PerProcessUserTimeLimit: LARGE_INTEGER {
-                // Convert cpu_limit_ms to 100-nanosecond intervals
-                // 1 ms = 10,000 100-ns intervals
-                LowPart: (config.cpu_limit_ms * 10_000) as u32,
-                HighPart: 0,
+        let raw = supervise(
+            child,
+            input.to_vec(),
+            Duration::from_secs(config.timeout_secs.max(1)),
+            |child| {
+                // Terminating the job kills every process it contains.
+                unsafe {
+                    let _ = TerminateJobObject(job, 1);
+                }
+                let _ = child.kill();
             },
-            ProcessMemoryLimit: config.memory_limit_bytes as DWORD,
-            ProcessActiveProcessLimit: config.process_limit,
-            Affinity: 0,
-            PriorityClass: 0,
-            AffinityMask: 0,
-        };
+        );
 
+        // SAFETY: the job handle is owned by this function and no longer used.
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+
+        let mut violations = unenforced_limits(config);
+        if config.disk_limit_bytes > 0 {
+            violations.push("disk write limit is not enforced on Windows".to_string());
+        }
+
+        Ok(finish(raw, config, violations))
+    }
+
+    fn create_job(config: &SandboxConfig) -> Result<HANDLE, String> {
+        // SAFETY: null security attributes and name are valid for CreateJobObjectW.
+        let job = unsafe { CreateJobObjectW(None, None) }
+            .map_err(|e| format!("failed to create job object: {}", e))?;
+
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+
+        info.BasicLimitInformation.ActiveProcessLimit = config.process_limit.max(1);
+        info.ProcessMemoryLimit = config.memory_limit_bytes as usize;
+
+        if config.cpu_limit_ms > 0 {
+            // 100-nanosecond intervals.
+            info.BasicLimitInformation.PerProcessUserTimeLimit =
+                (config.cpu_limit_ms * 10_000) as i64;
+            flags |= JOB_OBJECT_LIMIT_PROCESS_TIME;
+        }
+        info.BasicLimitInformation.LimitFlags = flags;
+
+        // SAFETY: `info` outlives the call and its size is passed correctly.
         let result = unsafe {
             SetInformationJobObject(
-                job_handle,
-                3 /* JobObjectBasicLimitInformation */,
-                &basic_limit as *const _ as *const std::os::raw::c_void,
-                std::mem::size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() as DWORD,
-            )
-        };
-        if result == 0 {
-            let err = std::io::Error::last().raw_os_error().unwrap_or(0);
-            let _ = CloseHandle(job_handle);
-            return Err(format!("failed to set job limits: error {}", err));
-        }
-
-        // Set extended limits
-        let mut extended_limit = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-            BasicLimitInformation: basic_limit,
-            ProcessMemoryLimit: config.memory_limit_bytes as DWORD,
-            ProcessActiveProcessLimit: config.process_limit,
-            JobMemoryLimit: config.disk_limit_bytes as DWORD,
-            JobProcessMemoryLimit: config.disk_limit_bytes as DWORD,
-            ProcessExecutionLimit: 0,
-            JobExecutionLimit: 0,
-        };
-
-        let result = unsafe {
-            SetInformationJobObject(
-                job_handle,
-                9 /* JobObjectExtendedLimitInformation */,
-                &extended_limit as *const _ as *const std::os::raw::c_void,
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
-            )
-        };
-        if result == 0 {
-            let _ = CloseHandle(job_handle);
-            return Err("failed to set extended job limits".to_string());
-        }
-
-        // Create a restricted token - remove unnecessary privileges
-        // (simplified - in production would use AdjustTokenPrivileges)
-        let _ = create_restricted_token();
-
-        // Build command line
-        let mut cmd_line = String::from(cmd);
-        for arg in args {
-            cmd_line.push_str(&format!(" \"{}\"", arg));
-        }
-
-        // Convert to wide string for CreateProcessW
-        let cmd_line_wide: Vec<u16> = cmd_line.encode_utf16().chain(std::iter::once(0)).collect();
-
-        // Create startup info
-        let mut si: STARTUPINFOW = std::mem::zeroed();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.dwFlags = winapi::shared::minwindef::STARTF_USESHOWWINDOW
-            | winapi::shared::minwindef::STARTF_FORCEONFEEDBACK;
-        si.hStdInput = NULL;
-        si.hStdOutput = NULL;
-        si.hStdError = NULL;
-        si.dwFlags |= winapi::shared::minwindef::STARTF_USESTDHANDLES;
-
-        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
-
-        let create_result = unsafe {
-            CreateProcessW(
-                NULL,                   // no module name (use command line)
-                cmd_line_wide.as_ptr() as *mut u8, // command line
-                None,                   // process security attributes
-                None,                   // primary thread security attributes
-                FALSE,                  // inherit handles
-                CREATE_SUSPENDED,         // creation flags
-                None,                   // environment
-                None,                   // current directory
-                &si,                    // startup info
-                &mut pi,                // process information
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         };
 
-        if create_result == 0 {
-            let _ = CloseHandle(job_handle);
-            return Err("failed to create process".to_string());
-        }
-
-        // Assign process to job object
-        let _ = unsafe { AssignProcessToJobObject(job_handle, pi.hProcess) };
-
-        // Resume the process
-        let _ = unsafe { ResumeThread(pi.hThread) };
-
-        // Wait for process completion with timeout
-        let start = std::time::Instant::now();
-        let mut waited = 0u64;
-        let mut exit_code: DWORD = 0;
-
-        loop {
-            if waited > (config.timeout_secs * 1000) {
-                // Timeout - terminate
-                let _ = TerminateProcess(pi.hProcess, 1);
-                let _ = CloseHandle(job_handle);
-                return Ok(ExecutionResult {
-                    exit_code: 1,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                    cpu_time_ms: 0,
-                    memory_peak_bytes: 0,
-                    elapsed_time_ms: (std::time::Instant::now() - start).as_millis() as u64,
-                    timed_out: true,
-                    oom_killed: false,
-                    sandbox_violations: vec![],
-                    output_trimmed: false,
-                });
+        if let Err(e) = result {
+            unsafe {
+                let _ = CloseHandle(job);
             }
-
-            // Wait for single object
-            let mut waited_ms = 0;
-            let mut exit_status: DWORD = 0;
-            let result = unsafe {
-                WaitForSingleObject(pi.hProcess, 100) // 100ms timeout
-            };
-
-            match result {
-                // WAIT_OBJECT_0 = 0 - process finished
-                0 => {
-                    // Get exit code
-                    let _ = GetProcessExitCode(pi.hProcess, &mut exit_code);
-                    let _ = CloseHandle(job_handle);
-                    break;
-                }
-                // WAIT_TIMEOUT = 258 - still running
-                258 => {
-                    waited += 100;
-                    continue;
-                }
-                _ => {
-                    let _ = CloseHandle(job_handle);
-                    break;
-                }
-            }
+            return Err(format!("failed to configure job object: {}", e));
         }
 
-        // Try to read stdout/stderr - in a full implementation, associate pipes with job
-        // For now, return empty strings (process was confined by job object)
-
-        Ok(ExecutionResult {
-            exit_code: exit_code as i32,
-            stdout: String::new(),
-            stderr: String::new(),
-            cpu_time_ms: 0,
-            memory_peak_bytes: 0,
-            elapsed_time_ms: (std::time::Instant::now() - start).as_millis() as u64,
-            timed_out: false,
-            oom_killed: false,
-            sandbox_violations: vec![],
-            output_trimmed: false,
-        })
-    }
-
-    fn create_restricted_token() {
-        // Create a restricted token by removing certain privileges
-        // This is a simplified version
-        // In production, would:
-        // 1. Open the process token
-        // 2. Disable/enable specific privileges
-        // 3. Create a new restricted token
-        // 4. Assign it to the process
-        //
-        // Privileges to remove typically include:
-        // - SE_ASSIGNPRIMARYTOKEN_PRIVILEGE
-        // - SE_IMPERSONATE_PRIVILEGE
-        // - SE_TAKEOWNERSHIP_PRIVILEGE
-        // - SE_LOAD_DRIVER_PRIVILEGE
-        //
-        // For now, this is a no-op stub that would be expanded in production.
+        Ok(job)
     }
 }
 
-// Helper string conversion for Windows
-mod wstring {
-    pub fn from_utf16_lossy(input: &[u8]) -> std::ffi::OsString {
-        // Simplified conversion - in production use proper Windows API
-        std::ffi::OsString::from(std::str::from_utf8_lossy(input))
+// ---------------------------------------------------------------------------
+// C API used by pkg/sandbox (Go, cgo)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+pub struct CSandboxResult {
+    pub exit_code: i32,
+    pub stdout: *mut std::ffi::c_char,
+    pub stderr: *mut std::ffi::c_char,
+    pub cpu_time_ms: u64,
+    pub memory_peak_bytes: u64,
+    pub elapsed_time_ms: u64,
+    pub timed_out: u8,
+    pub oom_killed: u8,
+    pub sandbox_violations: *mut std::ffi::c_char,
+    pub output_trimmed: u8,
+}
+
+fn to_c_string(value: &str) -> *mut std::ffi::c_char {
+    let sanitized = value.replace('\0', "");
+    std::ffi::CString::new(sanitized)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `cmd` must be a valid NUL-terminated string. `args` is a newline-separated
+/// argument list. `input` is a NUL-terminated stdin buffer. `cfg` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn run_sandbox(
+    cmd: *const std::ffi::c_char,
+    args: *const std::ffi::c_char,
+    input: *const std::ffi::c_char,
+    cfg: *const SandboxConfig,
+) -> *mut CSandboxResult {
+    if cmd.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let cmd = std::ffi::CStr::from_ptr(cmd).to_string_lossy().into_owned();
+    let raw_args = if args.is_null() {
+        String::new()
+    } else {
+        std::ffi::CStr::from_ptr(args)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let args: Vec<String> = raw_args
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| line.to_string())
+        .collect();
+    let stdin = if input.is_null() {
+        Vec::new()
+    } else {
+        std::ffi::CStr::from_ptr(input).to_bytes().to_vec()
+    };
+    let config = if cfg.is_null() {
+        SandboxConfig::default()
+    } else {
+        (*cfg).clone()
+    };
+
+    match execute(&cmd, &args, &stdin, &config) {
+        Ok(result) => Box::into_raw(Box::new(CSandboxResult {
+            exit_code: result.exit_code,
+            stdout: to_c_string(&result.stdout),
+            stderr: to_c_string(&result.stderr),
+            cpu_time_ms: result.cpu_time_ms,
+            memory_peak_bytes: result.memory_peak_bytes,
+            elapsed_time_ms: result.elapsed_time_ms,
+            timed_out: result.timed_out as u8,
+            oom_killed: result.oom_killed as u8,
+            sandbox_violations: to_c_string(&result.sandbox_violations.join("\n")),
+            output_trimmed: result.output_trimmed as u8,
+        })),
+        Err(_) => std::ptr::null_mut(),
     }
 }
 
-// ============================================================================
-// Helper functions (cross-platform)
-// ============================================================================
+/// # Safety
+/// `result` must come from [`run_sandbox`] and must not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn free_result(result: *mut CSandboxResult) {
+    if result.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(result);
+    if !boxed.stdout.is_null() {
+        drop(std::ffi::CString::from_raw(boxed.stdout));
+    }
+    if !boxed.stderr.is_null() {
+        drop(std::ffi::CString::from_raw(boxed.stderr));
+    }
+    if !boxed.sandbox_violations.is_null() {
+        drop(std::ffi::CString::from_raw(boxed.sandbox_violations));
+    }
+}
 
-fn fork() -> Result<i32, String> {
-    unsafe {
-        let pid = libc::fork();
-        if pid == -1 {
-            Err(std::io::Error::last().unwrap_or(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "fork failed",
-            )).to_string())
-        } else {
-            Ok(pid)
+/// # Safety
+/// `value` must be a pointer returned by this library's string helpers.
+#[no_mangle]
+pub unsafe extern "C" fn free_string(value: *mut std::ffi::c_char) {
+    if !value.is_null() {
+        drop(std::ffi::CString::from_raw(value));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell(script: &str) -> (String, Vec<String>) {
+        #[cfg(target_os = "windows")]
+        {
+            (
+                "cmd.exe".to_string(),
+                vec!["/C".to_string(), script.to_string()],
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), script.to_string()],
+            )
         }
     }
-}
 
-fn waitpid(pid: i32, options: Option<i32>) -> Result<i32, String> {
-    unsafe {
-        let mut status: i32 = 0;
-        let result = libc::waitpid(pid, &mut status, options.unwrap_or(0));
-        if result == -1 {
-            Err(std::io::Error::last().unwrap_or(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "waitpid failed",
-            )).to_string())
-        } else {
-            Ok(status)
+    fn config() -> SandboxConfig {
+        SandboxConfig {
+            timeout_secs: 5,
+            ..SandboxConfig::default()
         }
     }
-}
 
-fn kill(pid: i32, sig: i32) -> Result<(), String> {
-    unsafe {
-        let result = libc::kill(pid, sig);
-        if result == -1 {
-            Err(std::io::Error::last().unwrap_or(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "kill failed",
-            )).to_string())
-        } else {
-            Ok(())
-        }
+    #[test]
+    fn captures_stdout() {
+        let (cmd, args) = shell("echo hello");
+        let result = execute(&cmd, &args, b"", &config()).expect("execution failed");
+        assert!(
+            result.stdout.contains("hello"),
+            "stdout: {:?}",
+            result.stdout
+        );
+        assert_eq!(result.exit_code, 0);
+        assert!(!result.timed_out);
     }
-}
 
-fn execve(
-    filename: *const i8,
-    argv: &[*const i8],
-    envp: &[*const *const i8],
-) -> i32 {
-    unsafe { libc::execve(filename, argv.as_ptr() as *const *const i8, envp.as_ptr() as *const *const i8) }
-}
+    #[test]
+    fn captures_stderr() {
+        let (cmd, args) = shell("echo oops 1>&2");
+        let result = execute(&cmd, &args, b"", &config()).expect("execution failed");
+        assert!(
+            result.stderr.contains("oops"),
+            "stderr: {:?}",
+            result.stderr
+        );
+    }
 
-// Cross-platform pipe creation
-fn create_pipe() -> Result<(std::fs::File, std::fs::File), String> {
-    std::os::unix::io::pipe()
+    #[test]
+    fn reports_non_zero_exit_code() {
+        let (cmd, args) = shell("exit 3");
+        let result = execute(&cmd, &args, b"", &config()).expect("execution failed");
+        assert_eq!(result.exit_code, 3);
+    }
+
+    #[test]
+    fn forwards_stdin() {
+        #[cfg(target_os = "windows")]
+        let script = "more";
+        #[cfg(not(target_os = "windows"))]
+        let script = "cat";
+
+        let (cmd, args) = shell(script);
+        let result = execute(&cmd, &args, b"piped input\n", &config()).expect("execution failed");
+        assert!(
+            result.stdout.contains("piped input"),
+            "stdout: {:?}",
+            result.stdout
+        );
+    }
+
+    #[test]
+    fn enforces_timeout() {
+        #[cfg(target_os = "windows")]
+        let script = "ping -n 6 127.0.0.1 > nul";
+        #[cfg(not(target_os = "windows"))]
+        let script = "sleep 5";
+
+        let (cmd, args) = shell(script);
+        let mut cfg = config();
+        cfg.timeout_secs = 1;
+
+        let start = Instant::now();
+        let result = execute(&cmd, &args, b"", &cfg).expect("execution failed");
+
+        assert!(result.timed_out, "process should have timed out");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "kill was too slow"
+        );
+    }
+
+    #[test]
+    fn scrubs_environment() {
+        std::env::set_var("QORVEX_SECRET", "leaked");
+
+        #[cfg(target_os = "windows")]
+        let script = "echo %QORVEX_SECRET%";
+        #[cfg(not(target_os = "windows"))]
+        let script = "echo $QORVEX_SECRET";
+
+        let (cmd, args) = shell(script);
+        let result = execute(&cmd, &args, b"", &config()).expect("execution failed");
+
+        assert!(
+            !result.stdout.contains("leaked"),
+            "secret leaked into child: {:?}",
+            result.stdout
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_command() {
+        let result = execute("qorvex-command-that-does-not-exist", &[], b"", &config());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn reports_unenforced_limits() {
+        let (cmd, args) = shell("echo ok");
+        let result = execute(&cmd, &args, b"", &config()).expect("execution failed");
+        assert!(result
+            .sandbox_violations
+            .iter()
+            .any(|v| v.contains("network isolation")));
+    }
 }

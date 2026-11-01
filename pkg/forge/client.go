@@ -14,10 +14,10 @@ import (
 
 // AuditCategory maps Forge verdict categories to Qorvex scanner categories.
 type AuditCategory struct {
-	Name      string `json:"name"`
-	Severity  string `json:"severity"` // critical|high|medium|low|info
-	Category  string `json:"category"` // security|secret|quality|license|sast|dependency
-	CWE       string `json:"cwe,omitempty"`
+	Name        string `json:"name"`
+	Severity    string `json:"severity"` // critical|high|medium|low|info
+	Category    string `json:"category"` // security|secret|quality|license|sast|dependency
+	CWE         string `json:"cwe,omitempty"`
 	Remediation string `json:"remediation,omitempty"`
 }
 
@@ -115,7 +115,7 @@ func ScanForge(projectPath string) (*Finding, error) {
 		Severity:    SeverityFor(result.Verdict),
 		Category:    "security",
 		Description: fmt.Sprintf("Forge verdict: %s (%d findings)", result.Verdict, len(findings)),
-		FilePath:     "",
+		FilePath:    "",
 	}, nil
 }
 

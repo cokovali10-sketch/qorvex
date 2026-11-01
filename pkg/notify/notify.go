@@ -17,8 +17,8 @@ import (
 type Event struct {
 	ID        string            `json:"id"`
 	Timestamp time.Time         `json:"timestamp"`
-	Type      string            `json:"type"`        // check.completed, check.failed, risk.critical, secret.found, scan.started
-	Severity  string            `json:"severity"`    // low, medium, high, critical
+	Type      string            `json:"type"`     // check.completed, check.failed, risk.critical, secret.found, scan.started
+	Severity  string            `json:"severity"` // low, medium, high, critical
 	Title     string            `json:"title"`
 	Message   string            `json:"message"`
 	ProjectID string            `json:"project_id,omitempty"`
@@ -127,13 +127,13 @@ func (w *WebhookNotifier) Name() string {
 
 // EmailNotifier delivers events via SMTP.
 type EmailNotifier struct {
-	host     string
-	port   int
-	user   string
-	pass   string
-	from   string
-	to     []string
-	auth   smtp.Auth
+	host string
+	port int
+	user string
+	pass string
+	from string
+	to   []string
+	auth smtp.Auth
 }
 
 func NewEmailNotifier(host string, port int, user, pass, from string, to ...string) *EmailNotifier {
@@ -183,10 +183,10 @@ func (e *EmailNotifier) Name() string {
 
 // SlackNotifier posts events to a Slack incoming webhook.
 type SlackNotifier struct {
-	url     string
-	channel string
+	url      string
+	channel  string
 	username string
-	client  *http.Client
+	client   *http.Client
 }
 
 func NewSlackNotifier(url, channel string) *SlackNotifier {
@@ -214,8 +214,8 @@ func (s *SlackNotifier) Notify(ctx context.Context, ev Event) error {
 	}
 
 	msg := map[string]interface{}{
-		"channel":   s.channel,
-		"username":  s.username,
+		"channel":    s.channel,
+		"username":   s.username,
 		"icon_emoji": ":bell:",
 		"attachments": []map[string]interface{}{
 			{
@@ -262,10 +262,10 @@ func (s *SlackNotifier) Name() string {
 
 // SeverityRouter routes events based on severity thresholds.
 type SeverityRouter struct {
-	notifiers map[string]Notifier
+	notifiers       map[string]Notifier
 	defaultNotifier Notifier
-	mu sync.RWMutex
-	threshold map[string]int
+	mu              sync.RWMutex
+	threshold       map[string]int
 }
 
 var severityRank = map[string]int{
@@ -277,8 +277,8 @@ var severityRank = map[string]int{
 
 func NewSeverityRouter() *SeverityRouter {
 	return &SeverityRouter{
-		notifiers:     map[string]Notifier{},
-		threshold:     map[string]int{"low": 1, "medium": 2, "high": 3, "critical": 4},
+		notifiers: map[string]Notifier{},
+		threshold: map[string]int{"low": 1, "medium": 2, "high": 3, "critical": 4},
 	}
 }
 
@@ -330,7 +330,7 @@ func (r *SeverityRouter) Name() string {
 type NoopNotifier struct{}
 
 func (NoopNotifier) Notify(ctx context.Context, ev Event) error { return nil }
-func (NoopNotifier) Name() string { return "noop" }
+func (NoopNotifier) Name() string                               { return "noop" }
 
 // ConsoleNotifier prints events to stdout.
 type ConsoleNotifier struct{}

@@ -7,9 +7,20 @@ package sandbox
 #include <stdlib.h>
 #include <string.h>
 
-// Forward declarations for Rust FFI
+// Layout must match `CSandboxResult` in rust/src/lib.rs.
 typedef struct SandboxConfig SandboxConfig;
-typedef struct ExecutionResult ExecutionResult;
+typedef struct ExecutionResult {
+    int exit_code;
+    char* stdout;
+    char* stderr;
+    unsigned long long cpu_time_ms;
+    unsigned long long memory_peak_bytes;
+    unsigned long long elapsed_time_ms;
+    unsigned char timed_out;
+    unsigned char oom_killed;
+    char* sandbox_violations;
+    unsigned char output_trimmed;
+} ExecutionResult;
 typedef char* CStr;
 
 ExecutionResult* run_sandbox(const char* cmd, const char* args, const char* input, SandboxConfig* cfg);
@@ -24,28 +35,28 @@ import (
 
 // SandboxResult maps Rust ExecutionResult to Go Finding-oriented output
 type SandboxResult struct {
-	ExitCode           int      `json:"exit_code"`
-	Stdout             string   `json:"stdout"`
-	Stderr             string   `json:"stderr"`
-	CPUTimeMs          uint64   `json:"cpu_time_ms"`
-	MemoryPeakBytes    uint64   `json:"memory_peak_bytes"`
-	ElapsedTimeMs      uint64   `json:"elapsed_time_ms"`
-	TimedOut           bool     `json:"timed_out"`
-	OomKilled          bool     `json:"oom_killed"`
-	SandboxViolations  []string `json:"sandbox_violations"`
-	OutputTrimmed      bool     `json:"output_trimmed"`
+	ExitCode          int      `json:"exit_code"`
+	Stdout            string   `json:"stdout"`
+	Stderr            string   `json:"stderr"`
+	CPUTimeMs         uint64   `json:"cpu_time_ms"`
+	MemoryPeakBytes   uint64   `json:"memory_peak_bytes"`
+	ElapsedTimeMs     uint64   `json:"elapsed_time_ms"`
+	TimedOut          bool     `json:"timed_out"`
+	OomKilled         bool     `json:"oom_killed"`
+	SandboxViolations []string `json:"sandbox_violations"`
+	OutputTrimmed     bool     `json:"output_trimmed"`
 }
 
 // Finding maps a sandbox violation to a security finding
 type Finding struct {
-	Severity     string `json:"severity"`
-	Category     string `json:"category"`
-	Description  string `json:"description"`
-	FilePath     string `json:"file_path,omitempty"`
-	LineStart    int    `json:"line_start,omitempty"`
-	CWE          string `json:"cwe,omitempty"`
-	Remediation  string `json:"remediation,omitempty"`
-	RuleID       string `json:"rule_id,omitempty"`
+	Severity    string `json:"severity"`
+	Category    string `json:"category"`
+	Description string `json:"description"`
+	FilePath    string `json:"file_path,omitempty"`
+	LineStart   int    `json:"line_start,omitempty"`
+	CWE         string `json:"cwe,omitempty"`
+	Remediation string `json:"remediation,omitempty"`
+	RuleID      string `json:"rule_id,omitempty"`
 }
 
 // Run executes command via Rust sandbox and converts to sandbox result
@@ -79,9 +90,9 @@ func Run(cmd string, args []string, input []byte, cfg *SandboxConfig) (*SandboxR
 	defer C.free_result(res)
 
 	s := &SandboxResult{
-		ExitCode: int(res.exit_code),
-		TimedOut: bool(res.timed_out),
-		OomKilled: bool(res.oom_killed),
+		ExitCode:  int(res.exit_code),
+		TimedOut:  res.timed_out != 0,
+		OomKilled: res.oom_killed != 0,
 	}
 
 	// Convert stdout/stderr strings
@@ -97,7 +108,7 @@ func Run(cmd string, args []string, input []byte, cfg *SandboxConfig) (*SandboxR
 	s.CPUTimeMs = uint64(res.cpu_time_ms)
 	s.MemoryPeakBytes = uint64(res.memory_peak_bytes)
 	s.ElapsedTimeMs = uint64(res.elapsed_time_ms)
-	s.OutputTrimmed = bool(res.output_trimmed)
+	s.OutputTrimmed = res.output_trimmed != 0
 
 	// Convert violations to findings
 	if res.sandbox_violations != nil {

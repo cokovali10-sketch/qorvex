@@ -1,0 +1,30 @@
+# Build artifacts
+qorvex
+qorvex.exe
+*.exe
+*.test
+
+# Rust
+rust/target/
+
+# Node
+ts/node_modules/
+ts/dist/
+
+# Python
+__pycache__/
+*.py[cod]
+python/.pytest_cache/
+
+# Runtime data
+.qorvex/
+logs/
+data/
+backups/
+sandbox/
+
+# VCS / IDE
+.git/
+.github/
+.idea/
+.vscode/

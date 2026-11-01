@@ -182,23 +182,34 @@ Security scanning pipelines are fragmented across SAST, DAST, SBOM, and reportin
 - **pkg/orchestrator**: pipeline orchestration.
 - **pkg/policy**: declarative security rules.
 - **pkg/report**: SARIF/JSON/HTML export.
-- **pkg/sandbox**: isolated execution (Rust FFI on Linux, stub elsewhere).
+- **pkg/sandbox**: cgo bindings to the Rust executor (Linux), stub elsewhere.
 - **pkg/sbom**: CycloneDX SBOM generation.
 - **pkg/store**: persistence.
-- **rust**: sandbox executor (Linux-only).
+- **rust**: execution engine. Linux uses `setrlimit` (CPU, address space, file size,
+  open files) plus a dedicated process group; Windows uses Job Objects (process
+  memory, CPU time, active process count). Both enforce a wall-clock timeout and
+  capture capped stdout/stderr. 8 unit tests run on both platforms.
 
 ## Trade-offs
 
-- Sandbox is Linux-only; Windows/macOS return "not available".
-- Rust executor requires cgo and a prebuilt lib.
+- Network and filesystem isolation are **not** enforced. Doing this correctly
+  needs Linux namespaces with elevated privileges (or a container runtime); we
+  prefer reporting that honestly over silently pretending.
+- Windows cannot enforce the disk-write limit through Job Objects; the engine
+  reports it in `sandbox_violations` instead of ignoring it.
+- The Go side reaches the engine through cgo, so Linux builds need a C toolchain
+  and `rust/target/release/libqorvex_sandbox.a`.
 - Policy engine is declarative; complex logic needs code changes.
 
 ## Benchmarks
 
-Go tests with `-race`. See CI.
+- Rust engine: 8 tests (`cargo test`), ~1.1 s total on Windows.
+- Python scanners: 14 tests (`pytest`), ~0.15 s.
+- Go: full `go test ./... -race` in CI.
 
 ## Limitations
 
-- Sandbox does not run on Windows/macOS.
+- Network/read-only-root isolation is not implemented (reported at runtime).
+- Windows disk-write limit is not enforced.
 - No multi-tenant isolation yet.
 - Report export formats limited to SARIF/JSON/HTML.
