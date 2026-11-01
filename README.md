@@ -1,3 +1,7 @@
+<div align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&color=0:0f172a,50:7c3aed,100:38bdf8&height=160&section=header&text=Qorvex&fontSize=64&fontColor=ffffff&fontAlignY=40&desc=AI+Code+Verification+Platform&descSize=16&descAlignY=62&animation=fadeIn" alt="header" />
+</div>
+
 ╔════════════════════════════════════════════════════════════════════╗
 ║  ◈◆◇  Q O R V E X  —  AI Code Verification Platform  ◇◆◈         ║
 ║     Build · Verify · Audit · Secure · Fail-Closed                ║
