@@ -302,9 +302,9 @@ mod linux {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                set_limit(libc::RLIMIT_CPU, cpu_seconds, cpu_seconds)?;
-                set_limit(libc::RLIMIT_AS, memory, memory)?;
-                set_limit(libc::RLIMIT_FSIZE, disk, disk)?;
+                set_limit(libc::RLIMIT_CPU as libc::c_int, cpu_seconds, cpu_seconds)?;
+                set_limit(libc::RLIMIT_AS as libc::c_int, memory, memory)?;
+                set_limit(libc::RLIMIT_FSIZE as libc::c_int, disk, disk)?;
                 for (name, soft, hard) in &extra {
                     if let Some(resource) = resource_by_name(name) {
                         set_limit(resource, *soft, *hard)?;
@@ -335,7 +335,7 @@ mod linux {
         Ok(finish(raw, config, unenforced_limits(config)))
     }
 
-    fn set_limit(resource: u32, soft: u64, hard: u64) -> std::io::Result<()> {
+    fn set_limit(resource: libc::c_int, soft: u64, hard: u64) -> std::io::Result<()> {
         let limit = libc::rlimit {
             rlim_cur: soft as libc::rlim_t,
             rlim_max: hard as libc::rlim_t,
@@ -347,14 +347,14 @@ mod linux {
         Ok(())
     }
 
-    fn resource_by_name(name: &str) -> Option<u32> {
+    fn resource_by_name(name: &str) -> Option<libc::c_int> {
         match name.to_ascii_uppercase().as_str() {
-            "CPU" => Some(libc::RLIMIT_CPU),
-            "AS" => Some(libc::RLIMIT_AS),
-            "FSIZE" => Some(libc::RLIMIT_FSIZE),
-            "NOFILE" => Some(libc::RLIMIT_NOFILE),
-            "NPROC" => Some(libc::RLIMIT_NPROC),
-            "CORE" => Some(libc::RLIMIT_CORE),
+            "CPU" => Some(libc::RLIMIT_CPU as libc::c_int),
+            "AS" => Some(libc::RLIMIT_AS as libc::c_int),
+            "FSIZE" => Some(libc::RLIMIT_FSIZE as libc::c_int),
+            "NOFILE" => Some(libc::RLIMIT_NOFILE as libc::c_int),
+            "NPROC" => Some(libc::RLIMIT_NPROC as libc::c_int),
+            "CORE" => Some(libc::RLIMIT_CORE as libc::c_int),
             _ => None,
         }
     }
