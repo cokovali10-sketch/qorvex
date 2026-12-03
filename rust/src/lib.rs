@@ -290,7 +290,7 @@ mod linux {
     ) -> Result<ExecutionResult, String> {
         let mut command = base_command(cmd, args, config);
 
-        let cpu_seconds = (config.cpu_limit_ms / 1000).max(1) as u64;
+        let cpu_seconds = (config.cpu_limit_ms / 1000).max(1);
         let memory = config.memory_limit_bytes;
         let disk = config.disk_limit_bytes;
         let extra = config.rlimits.clone();
@@ -302,9 +302,9 @@ mod linux {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                set_limit(libc::RLIMIT_CPU as u32, cpu_seconds, cpu_seconds)?;
-                set_limit(libc::RLIMIT_AS as u32, memory, memory)?;
-                set_limit(libc::RLIMIT_FSIZE as u32, disk, disk)?;
+                set_limit(libc::RLIMIT_CPU, cpu_seconds, cpu_seconds)?;
+                set_limit(libc::RLIMIT_AS, memory, memory)?;
+                set_limit(libc::RLIMIT_FSIZE, disk, disk)?;
                 for (name, soft, hard) in &extra {
                     if let Some(resource) = resource_by_name(name) {
                         set_limit(resource, *soft, *hard)?;
@@ -349,12 +349,12 @@ mod linux {
 
     fn resource_by_name(name: &str) -> Option<u32> {
         match name.to_ascii_uppercase().as_str() {
-            "CPU" => Some(libc::RLIMIT_CPU as u32),
-            "AS" => Some(libc::RLIMIT_AS as u32),
-            "FSIZE" => Some(libc::RLIMIT_FSIZE as u32),
-            "NOFILE" => Some(libc::RLIMIT_NOFILE as u32),
-            "NPROC" => Some(libc::RLIMIT_NPROC as u32),
-            "CORE" => Some(libc::RLIMIT_CORE as u32),
+            "CPU" => Some(libc::RLIMIT_CPU),
+            "AS" => Some(libc::RLIMIT_AS),
+            "FSIZE" => Some(libc::RLIMIT_FSIZE),
+            "NOFILE" => Some(libc::RLIMIT_NOFILE),
+            "NPROC" => Some(libc::RLIMIT_NPROC),
+            "CORE" => Some(libc::RLIMIT_CORE),
             _ => None,
         }
     }
